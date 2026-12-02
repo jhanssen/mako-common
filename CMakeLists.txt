@@ -53,6 +53,7 @@ target_include_directories(mako_log INTERFACE ${S})
 add_library(mako_gguf STATIC ${S}/gguf/gguf.cpp ${S}/gguf/model_files.cpp ${S}/gguf/read_pool.cpp ${S}/quant/dequant.cpp
             ${S}/quant/quantize.cpp)
 target_include_directories(mako_gguf PUBLIC ${S})
+target_link_libraries(mako_gguf PRIVATE mako_log)
 
 add_library(mako_mtl STATIC ${S}/mtl/metal_impl.cpp ${S}/mtl/context.cpp ${S}/mtl/gemv.cpp ${S}/mtl/gemm.cpp
             ${S}/mtl/embedded.cpp)

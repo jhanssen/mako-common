@@ -1,4 +1,5 @@
 #include "gguf/gguf.hpp"
+#include "gguf/read_pool.hpp"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -157,6 +158,7 @@ std::expected<File, std::string> File::open(const std::string& path)
     if (m == MAP_FAILED)
         return std::unexpected(std::format("mmap {}: {}", path, std::strerror(errno)));
     f.map_ = static_cast<const std::byte*>(m);
+    track_file(f.fd_, path, false, f.map_, f.size_);
 
     try {
         Reader r(f.map_, f.size_);
@@ -267,8 +269,10 @@ void File::unmap()
 {
     if (map_)
         ::munmap(const_cast<std::byte*>(map_), size_);
-    if (fd_ >= 0)
+    if (fd_ >= 0) {
+        untrack_file(fd_);
         ::close(fd_);
+    }
     map_ = nullptr;
     fd_ = -1;
 }
