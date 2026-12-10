@@ -13,6 +13,7 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 
 namespace mako::models {
@@ -23,7 +24,9 @@ using kernels::GateHeadsArgs;
 using kernels::GatedRmsArgs;
 using kernels::GdnConvArgs;
 using kernels::GdnPrepArgs;
+using kernels::HeadsArgs;
 using kernels::ScanArgs;
+using kernels::SwigluArgs;
 
 safetensors::Files open_files(const std::string& path)
 {
@@ -411,6 +414,243 @@ void QwenText::gated_attention(MTL::ComputeCommandEncoder*& enc, const Layer& L,
     const GateHeadsArgs ga{H, D, qw, D, 2 * D};
     dispatch(enc, "gate_heads", {att, q}, &ga, sizeof(ga), MTL::Size(D, H, T), MTL::Size(64, 1, 1));
     proj(enc, L.o, att, 0, y, 0, T);
+}
+
+void QwenText::load_head(const std::string& path)
+{
+    const safetensors::Files f = open_files(path);
+    lm_head_ = upload(f, "lm_head.weight", true);
+    if (lm_head_.dims.size() != 2 || lm_head_.dims[0] != E_)
+        throw std::runtime_error(std::format("{}: lm_head.weight is not {} wide", path, E_));
+}
+
+uint32_t QwenText::load_adapter(const std::string& dir)
+{
+    if (qwen35_)
+        throw std::runtime_error("text encoder: generation is Qwen3-VL's alone");
+    const auto cfg = read_json_file(dir + "/adapter_config.json");
+    for (const char* k : {"use_dora", "use_rslora", "fan_in_fan_out", "lora_bias"})
+        if (cfg.contains(k) && cfg[k].is_boolean() && cfg[k].get_boolean())
+            throw std::runtime_error(std::format("{}: the adapter uses {}", dir, k));
+    for (const char* k : {"rank_pattern", "alpha_pattern"})
+        if (cfg.contains(k) && cfg[k].is_object() && !cfg[k].get_object().empty())
+            throw std::runtime_error(std::format("{}: the adapter uses {}", dir, k));
+    if (!cfg.contains("r") || !cfg["r"].is_number() || !cfg.contains("lora_alpha") || !cfg["lora_alpha"].is_number())
+        throw std::runtime_error(dir + ": adapter_config.json has no r or lora_alpha");
+    const double scale = cfg["lora_alpha"].get_number() / cfg["r"].get_number();
+    auto file = safetensors::File::open(dir + "/adapter_model.safetensors");
+    if (!file)
+        throw std::runtime_error(file.error());
+    static constexpr std::pair<const char*, int> kModules[] = {
+        {"self_attn.q_proj", kSideQ}, {"self_attn.k_proj", kSideK},  {"self_attn.v_proj", kSideV},
+        {"self_attn.o_proj", kSideO}, {"mlp.gate_proj", kSideGate}, {"mlp.up_proj", kSideUp},
+        {"mlp.down_proj", kSideDown}};
+    // Each module's A [rank][k] and B [rows][rank].
+    std::map<std::pair<uint32_t, int>, std::array<const gguf::Tensor*, 2>> pairs;
+    for (const auto& t : file->tensors()) {
+        std::string_view n = t.name;
+        for (const char* p : {"base_model.model.model.", "base_model.model."})
+            if (n.starts_with(p)) {
+                n.remove_prefix(std::strlen(p));
+                break;
+            }
+        if (n.starts_with("visual."))
+            continue;
+        int part = -1;
+        for (const auto& [suffix, i] : {std::pair{".lora_A.weight", 0}, std::pair{".lora_B.weight", 1}})
+            if (n.ends_with(suffix)) {
+                n.remove_suffix(std::strlen(suffix));
+                part = i;
+            }
+        unsigned layer = 0;
+        int used = 0;
+        const std::string m(n);
+        int which = -1;
+        if (part >= 0 && std::sscanf(m.c_str(), "language_model.layers.%u.%n", &layer, &used) == 1 && used > 0)
+            for (const auto& [name, w] : kModules)
+                if (std::string_view(m).substr(size_t(used)) == name)
+                    which = w;
+        if (which < 0 || layer >= layers_.size())
+            throw std::runtime_error(std::format("{}: the adapter's {} adapts nothing here", dir, t.name));
+        pairs[{layer, which}][part] = &t;
+    }
+    side_.assign(layers_.size(), {});
+    // Rounded to nearest even.
+    auto bf16 = [](float f) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return uint16_t((u + 0x7fff + ((u >> 16) & 1)) >> 16);
+    };
+    for (const auto& [at, p] : pairs) {
+        const Layer& L = layers_[at.first];
+        const Tensor& W = at.second == kSideQ ? L.q : at.second == kSideK ? L.k : at.second == kSideV ? L.v
+                          : at.second == kSideO ? L.o : at.second == kSideGate ? L.gate
+                          : at.second == kSideUp ? L.up : L.down;
+        const uint32_t k = uint32_t(W.dims[0]), n = uint32_t(W.dims[1]);
+        if (!p[0] || !p[1])
+            throw std::runtime_error(std::format("{}: layer {} has half an adapter", dir, at.first));
+        const uint32_t rank = uint32_t(p[0]->dims[1]), R = round_up(rank, 64);
+        if (p[0]->dims[0] != k || p[1]->dims[0] != rank || p[1]->dims[1] != n)
+            throw std::runtime_error(std::format("{}: layer {}'s adapter does not fit its matrix", dir, at.first));
+        const auto a = read_floats(*file, *p[0]), b = read_floats(*file, *p[1]);
+        Side& s = side_[at.first][at.second];
+        s.down = reserve(uint64_t(R) * k * 2, gguf::Type::BF16, {k, R});
+        s.up = reserve(uint64_t(n) * R * 2, gguf::Type::BF16, {R, n});
+        auto* d = reinterpret_cast<uint16_t*>(static_cast<char*>(s.down.buf->contents()) + s.down.off);
+        auto* u = reinterpret_cast<uint16_t*>(static_cast<char*>(s.up.buf->contents()) + s.up.off);
+        std::memset(d, 0, uint64_t(R) * k * 2);
+        std::memset(u, 0, uint64_t(n) * R * 2);
+        for (uint64_t i = 0; i < uint64_t(rank) * k; ++i)
+            d[i] = bf16(a[i]);
+        for (uint32_t r = 0; r < n; ++r)
+            for (uint32_t j = 0; j < rank; ++j)
+                u[uint64_t(r) * R + j] = bf16(float(scale * b[uint64_t(r) * rank + j]));
+    }
+    return uint32_t(pairs.size());
+}
+
+std::vector<int32_t> QwenText::generate(std::span<const int32_t> prompt, uint32_t max_new,
+                                        const std::function<int32_t(std::span<const float>)>& next, bool adapter)
+{
+    if (qwen35_)
+        throw std::runtime_error("text encoder: generation is Qwen3-VL's alone");
+    if (!lm_head_.buf || !norm_.buf)
+        throw std::runtime_error("text encoder: no head or final norm to generate with");
+    if (adapter && side_.empty())
+        throw std::runtime_error("text encoder: no adapter loaded");
+    if (prompt.empty())
+        throw std::runtime_error("text encoder: nothing to continue");
+    const uint32_t cap = round_up(uint32_t(prompt.size()) + max_new, 128);
+    cache_k_.clear();
+    cache_v_.clear();
+    for (uint32_t il = 0; il < layers_.size(); ++il) {
+        cache_k_.push_back(scratch(std::format("g_k{}", il), uint64_t(kv_) * cap * kHeadDim * 2));
+        cache_v_.push_back(scratch(std::format("g_v{}", il), uint64_t(kv_) * cap * kHeadDim * 2));
+        std::memset(cache_k_.back()->contents(), 0, cache_k_.back()->length());
+        std::memset(cache_v_.back()->contents(), 0, cache_v_.back()->length());
+    }
+    struct Done {
+        QwenText& t;
+        ~Done()
+        {
+            t.side_on_ = false;
+            for (uint32_t il = 0; il < t.cache_k_.size(); ++il) {
+                t.drop_scratch(std::format("g_k{}", il));
+                t.drop_scratch(std::format("g_v{}", il));
+            }
+            t.cache_k_.clear();
+            t.cache_v_.clear();
+        }
+    } done{*this};
+    side_on_ = adapter;
+    std::vector<float> logits(lm_head_.dims[1]);
+    pass(prompt, 0, cap, logits);
+    std::vector<int32_t> out;
+    for (uint32_t pos = uint32_t(prompt.size()); out.size() < max_new; ++pos) {
+        const int32_t t = next(logits);
+        if (t < 0)
+            break;
+        out.push_back(t);
+        if (out.size() < max_new)
+            pass(std::span(&out.back(), 1), pos, cap, logits);
+    }
+    return out;
+}
+
+void QwenText::pass(std::span<const int32_t> ids, uint32_t pos0, uint32_t cap, std::span<float> logits)
+{
+    const uint32_t T = uint32_t(ids.size()), E = E_, kv = kv_ * kHeadDim, qw = heads_ * kHeadDim;
+    const uint32_t nff = uint32_t(layers_[0].gate.dims[1]), q_pad = round_up(T, kAttnRows), pairs = kHeadDim / 2;
+    if (pos0 + T > cap)
+        throw std::runtime_error("text encoder: past the cache");
+    MTL::Buffer* x = scratch("g_x", uint64_t(T) * E * 4);
+    MTL::Buffer* xn = scratch("g_xn", uint64_t(T) * E * 4);
+    MTL::Buffer* q = scratch("g_q", uint64_t(T) * qw * 4);
+    MTL::Buffer* k = scratch("g_kr", uint64_t(T) * kv * 4);
+    MTL::Buffer* v = scratch("g_vr", uint64_t(T) * kv * 4);
+    MTL::Buffer* qh = scratch("g_qh", uint64_t(heads_) * q_pad * kHeadDim * 2);
+    MTL::Buffer* att = scratch("g_att", uint64_t(T) * qw * 4);
+    MTL::Buffer* y = scratch("g_y", uint64_t(T) * E * 4);
+    MTL::Buffer* gu = scratch("g_gu", uint64_t(T) * nff * 8);
+    MTL::Buffer* m = scratch("g_m", uint64_t(T) * nff * 4);
+    MTL::Buffer* cs = scratch("g_cs", uint64_t(T) * pairs * 8);
+    MTL::Buffer* out = scratch("g_logits", logits.size() * 4);
+    embed(ids, static_cast<float*>(x->contents()));
+    auto* c = static_cast<float*>(cs->contents());
+    for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t i = 0; i < pairs; ++i) {
+            const float inv = 1.0f / std::pow(theta_, float(2 * i) / float(kHeadDim));
+            const float ang = float(pos0 + t) * inv;
+            c[(uint64_t(t) * pairs + i) * 2] = std::cos(ang);
+            c[(uint64_t(t) * pairs + i) * 2 + 1] = std::sin(ang);
+        }
+
+    MTL::CommandBuffer* cb = ctx_.queue()->commandBuffer();
+    cur_cb_ = cb;
+    MTL::ComputeCommandEncoder* enc = encoder(cb, 0, -1);
+    // A projection's adapter, added to its output (n wide).
+    auto side = [&](uint32_t il, int which, MTL::Buffer* in, Arg o, uint32_t n) {
+        if (!side_on_ || !side_[il][which].down.buf)
+            return;
+        const Side& s = side_[il][which];
+        const uint32_t R = uint32_t(s.down.dims[1]);
+        MTL::Buffer* lo = scratch("g_side_lo", uint64_t(T) * R * 4);
+        MTL::Buffer* sy = scratch("g_side_y", uint64_t(T) * n * 4);
+        proj(enc, s.down, in, 0, lo, 0, T);
+        proj(enc, s.up, lo, 0, sy, 0, T);
+        const uint32_t aa[2] = {n, n};
+        dispatch_at(enc, "add_rows", {o, Arg{sy}}, aa, sizeof(aa), MTL::Size(n, T, 1), MTL::Size(256, 1, 1));
+    };
+    // Heads of T rows into a cache from row pos0 (rope: rotated by cs).
+    auto cache = [&](MTL::Buffer* src, bool rope, MTL::Buffer* dst) {
+        const HeadsArgs a{T, kv, 0, kHeadDim, cap, pos0, rope ? 1u : 0u};
+        dispatch(enc, "heads_half", {src, rope ? cs : src, dst}, &a, sizeof(a), MTL::Size(kHeadDim / 2, T, kv_),
+                 MTL::Size(64, 1, 1));
+    };
+    // As encode(): a prompt's first token's outlier channels need more than bfloat activations.
+    bf16_split_ = T > 1;
+    for (uint32_t il = 0; il < layers_.size(); ++il) {
+        const Layer& L = layers_[il];
+        cur_layer_ = il;
+        norm(enc, x, &L.attn_norm, xn, T, E, E, eps_);
+        proj(enc, L.q, xn, 0, q, 0, T);
+        side(il, kSideQ, xn, Arg{q}, qw);
+        proj(enc, L.k, xn, 0, k, 0, T);
+        side(il, kSideK, xn, Arg{k}, kv);
+        proj(enc, L.v, xn, 0, v, 0, T);
+        side(il, kSideV, xn, Arg{v}, kv);
+        norm(enc, q, &L.q_norm, q, T * heads_, kHeadDim, kHeadDim, eps_);
+        norm(enc, k, &L.k_norm, k, T * kv_, kHeadDim, kHeadDim, eps_);
+        heads(enc, q, qw, 0, heads_, T, q_pad, cs, 1, qh);
+        cache(k, true, cache_k_[il]);
+        cache(v, false, cache_v_[il]);
+        attention(enc, qh, cache_k_[il], cache_v_[il], att, T, q_pad, pos0 + T, cap, heads_, kv_, pos0, UINT32_MAX);
+        proj(enc, L.o, att, 0, y, 0, T);
+        side(il, kSideO, att, Arg{y}, E);
+        add(enc, x, y, x, T * E);
+        norm(enc, x, &L.ffn_norm, xn, T, E, E, eps_);
+        if (side_on_) {
+            const uint64_t rows = uint64_t(T) * nff * 4;
+            proj(enc, L.gate, xn, 0, gu, 0, T);
+            side(il, kSideGate, xn, Arg{gu}, nff);
+            proj(enc, L.up, xn, 0, gu, rows, T);
+            side(il, kSideUp, xn, Arg{gu, rows}, nff);
+            const SwigluArgs sa{T * nff, 0.0f};
+            dispatch_at(enc, "swiglu", {Arg{gu}, Arg{gu, rows}, Arg{m}}, &sa, sizeof(sa), MTL::Size(T * nff, 1, 1),
+                        MTL::Size(256, 1, 1));
+            proj(enc, L.down, m, 0, y, 0, T);
+            side(il, kSideDown, m, Arg{y}, E);
+        } else {
+            ffn_dense(enc, L.gate, L.up, L.down, xn, y, 0.0f, T);
+        }
+        add(enc, x, y, x, T * E);
+    }
+    norm(enc, x, &norm_, xn, 1, E, E, eps_, uint64_t(T - 1) * E * 4, 0);
+    bf16_split_ = false;
+    proj(enc, lm_head_, xn, 0, out, 0, 1);
+    enc->endEncoding();
+    finish(cb);
+    std::memcpy(logits.data(), out->contents(), logits.size() * 4);
 }
 
 } // namespace mako::models

@@ -2,7 +2,9 @@
 
 #include "models/runtime.hpp"
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -40,6 +42,17 @@ public:
     std::vector<float> encode(std::span<const int32_t> ids, uint32_t drop, std::span<const uint32_t> taps = {},
                               bool normed = false, std::span<const Vision> vision = {});
     uint32_t width() const { return E_; }
+
+    // Generation (Qwen3-VL's language model): its head from a safetensors file holding lm_head.weight.
+    void load_head(const std::string& path);
+    // A PEFT LoRA directory (adapter_config.json, adapter_model.safetensors) for the language model, kept beside its
+    // matrices and applied only by generate() with `adapter` set; the vision tower's modules are skipped. Returns
+    // the matrices adapted.
+    uint32_t load_adapter(const std::string& dir);
+    // Continues `prompt` one token at a time: next(logits) picks each token from the logits after the last one
+    // (negative: stop). Returns the tokens picked, at most max_new.
+    std::vector<int32_t> generate(std::span<const int32_t> prompt, uint32_t max_new,
+                                  const std::function<int32_t(std::span<const float>)>& next, bool adapter);
     static constexpr uint32_t kDeepstack = 3; // layers an image's DeepStack features go into
     uint32_t layers() const { return uint32_t(layers_.size()); }
     bool qwen35() const { return qwen35_; }
@@ -58,6 +71,9 @@ private:
     void linear_layer(MTL::ComputeCommandEncoder*& enc, const Layer& L, MTL::Buffer* xn, MTL::Buffer* y, uint32_t T);
     void gated_attention(MTL::ComputeCommandEncoder*& enc, const Layer& L, MTL::Buffer* xn, MTL::Buffer* y, uint32_t T,
                          MTL::Buffer* cs);
+    // generate()'s pass over tokens at positions pos0 on: their keys and values into the cache (cap rows a head), the
+    // last token's logits into `logits`.
+    void pass(std::span<const int32_t> ids, uint32_t pos0, uint32_t cap, std::span<float> logits);
     // Rows of the token embedding table (BF16, read from the file).
     void embed(std::span<const int32_t> ids, float* out) const;
 
@@ -71,6 +87,17 @@ private:
     // and the delta rule's key and value heads (of 128).
     bool qwen35_ = false;
     uint32_t head_ = kHeadDim, rot_ = kHeadDim, key_heads_ = 0, value_heads_ = 0;
+
+    // Generation: the head, an adapter's matrices beside each layer's (down [rank][k], up [n][rank] scaled, the rank
+    // padded to 64), whether they apply, and the cache.
+    Tensor lm_head_;
+    enum { kSideQ, kSideK, kSideV, kSideO, kSideGate, kSideUp, kSideDown, kSides };
+    struct Side {
+        Tensor down, up;
+    };
+    std::vector<std::array<Side, kSides>> side_;
+    bool side_on_ = false;
+    std::vector<MTL::Buffer*> cache_k_, cache_v_;
 };
 
 } // namespace mako::models
