@@ -251,9 +251,14 @@ void Runtime::proj(MTL::ComputeCommandEncoder*& enc, const Tensor& w, MTL::Buffe
             after(enc, std::format("gemm I8 {}x{}", k, n));
         return;
     }
-    if (mtl::Gemm::bf16_input(w.type)) { // BF16 matrices have only the GEMM
+    if (mtl::Gemm::bf16_input(w.type)) {
         if (k % 64)
             throw std::runtime_error(std::format("BF16 {}x{}: k must be a multiple of 64", k, n));
+        if (T < gemm_min_tokens_) { // a few tokens: the GEMV, x rounded to bfloat as the GEMM takes it unless split
+            const Dense d{&w, x, x_off, y, y_off, ldy, false, 0, !bf16_split_};
+            gemv_dense(enc, std::span(&d, 1), T);
+            return;
+        }
         MTL::Buffer* xb = scratch("xb", uint64_t(T) * k * 2);
         gemm_->to_bf16(enc, x, x_off, T, k, 0, xb, 0);
         gemm_->encode(enc, w.type, k, n, T, w.buf, w.off, xb, 0, y, y_off, ldy);
@@ -306,6 +311,39 @@ void Runtime::proj(MTL::ComputeCommandEncoder*& enc, const Tensor& w, MTL::Buffe
     for (int rep_ = repeats(last_pso_); rep_ > 0; --rep_)
         enc->dispatchThreads(MTL::Size(n, T, 1), MTL::Size(256, 1, 1));
     after(enc, "copy_rows");
+}
+
+void Runtime::gemv_dense(MTL::ComputeCommandEncoder*& enc, std::span<const Dense> jobs, uint32_t T)
+{
+    if (jobs.empty() || jobs.size() > 4)
+        throw std::runtime_error(std::format("gemv_dense: {} jobs", jobs.size()));
+    for (uint32_t t0 = 0; t0 < T; t0 += 4) {
+        const uint32_t nt = std::min(T - t0, 4u);
+        kernels::DenseArgs a{};
+        a.jobs = uint32_t(jobs.size());
+        uint32_t tgs = 0;
+        enc->setComputePipelineState(pso(std::format("gemv_dense_bf16_{}", nt)));
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Dense& d = jobs[std::min<size_t>(i, jobs.size() - 1)];
+            const uint32_t k = uint32_t(d.w->dims[0]), n = uint32_t(d.w->dims[1]);
+            if (d.w->type != gguf::Type::BF16 || k % 8)
+                throw std::runtime_error(std::format("gemv_dense: {} {}x{} is not BF16 rows of a multiple of 8",
+                                                     gguf::traits(d.w->type).name, k, n));
+            const uint32_t ldx = d.ldx ? d.ldx : k, ldy = d.ldy ? d.ldy : n;
+            enc->setBuffer(d.w->buf, d.w->off, i);
+            enc->setBuffer(d.x, d.x_off + uint64_t(t0) * ldx * 4, 4 + i);
+            enc->setBuffer(d.y, d.y_off + uint64_t(t0) * ldy * 4, 8 + i);
+            if (i < jobs.size()) {
+                a.job[i] = {k, n, ldx, ldy, d.acc ? 1u : 0u, tgs, d.bf16_x ? 1u : 0u};
+                tgs += (n + 1) / 2; // two rows a threadgroup
+            }
+        }
+        enc->setBytes(&a, sizeof(a), 12);
+        for (int rep_ = repeats(last_pso_); rep_ > 0; --rep_)
+            enc->dispatchThreadgroups(MTL::Size(tgs, 1, 1), MTL::Size(128, 1, 1));
+        if (tel_ == Telemetry::kernels)
+            after(enc, "gemv_dense");
+    }
 }
 
 MTL::Buffer* Runtime::halves(MTL::ComputeCommandEncoder* enc, MTL::Buffer* x, uint64_t x_off, uint32_t rows,

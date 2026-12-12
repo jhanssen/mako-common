@@ -270,6 +270,27 @@ void TransformerRuntime::attention(MTL::ComputeCommandEncoder*& enc, MTL::Buffer
     after(enc, fn);
 }
 
+void TransformerRuntime::attention_decode(MTL::ComputeCommandEncoder*& enc, MTL::Buffer* q, MTL::Buffer* k,
+                                          MTL::Buffer* v, MTL::Buffer* o, uint32_t n_q, uint32_t q_pad, uint32_t n_k,
+                                          uint32_t k_pad, uint32_t heads, uint32_t kv_heads, uint32_t q_pos0)
+{
+    if (n_q == 0 || n_q > 4 || heads % kv_heads)
+        throw std::runtime_error(std::format("attention_decode: {} queries, {} / {} heads", n_q, heads, kv_heads));
+    // About 256 threadgroups, at least 64 keys each.
+    const uint32_t want = std::max(1u, 256 / kv_heads);
+    const uint32_t chunk = std::max(64u, round_up((n_k + want - 1) / want, 64));
+    const uint32_t splits = (n_k + chunk - 1) / chunk;
+    const kernels::DecodeAttnArgs a{n_q, q_pad, n_k, k_pad, heads, kv_heads, q_pos0, chunk, splits,
+                                    1.0f / std::sqrt(float(kHeadDim))};
+    MTL::Buffer* part = scratch("ad_part", uint64_t(splits) * n_q * heads * kHeadDim * 4);
+    MTL::Buffer* ml = scratch("ad_ml", uint64_t(splits) * n_q * heads * 8);
+    const uint32_t nsg = std::min(heads / kv_heads, 4u);
+    dispatch(enc, "attn_decode", {q, k, v, part, ml}, &a, sizeof(a), MTL::Size(splits, kv_heads, 1),
+             MTL::Size(32 * nsg, 1, 1), false);
+    dispatch(enc, "attn_decode_merge", {part, ml, o}, &a, sizeof(a), MTL::Size(n_q, heads, 1),
+             MTL::Size(kHeadDim, 1, 1), false);
+}
+
 namespace {
 using kernels::CubeArgs;
 using kernels::SparseAttnArgs;

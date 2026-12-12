@@ -94,6 +94,11 @@ protected:
     void attention(MTL::ComputeCommandEncoder*& enc, MTL::Buffer* q, MTL::Buffer* k, MTL::Buffer* v, MTL::Buffer* o,
                    uint32_t n_q, uint32_t q_pad, uint32_t n_k, uint32_t k_pad, uint32_t heads, uint32_t kv_heads,
                    uint32_t q_pos0, uint32_t block, uint32_t dim = kHeadDim, MTL::Buffer* limits = nullptr);
+    // attention() for at most 4 queries over 128-wide heads, each query at q_pos0 + its row seeing the keys up to
+    // its position (causal): the keys split across threadgroups, then merged.
+    void attention_decode(MTL::ComputeCommandEncoder*& enc, MTL::Buffer* q, MTL::Buffer* k, MTL::Buffer* v,
+                          MTL::Buffer* o, uint32_t n_q, uint32_t q_pad, uint32_t n_k, uint32_t k_pad, uint32_t heads,
+                          uint32_t kv_heads, uint32_t q_pos0);
     // Block-sparse attention over 128-wide heads for a sequence whose first n_cubes * 64 rows are 64-row cubes of
     // video tokens (padding rows with valid 0) and whose rows [dense0, dense1) are the others: cube_select picks, per
     // head and query cube, the `topk` key cubes by the dot product of the cubes' mean q and k (cnt[c]: a cube's valid

@@ -49,10 +49,19 @@ public:
     // matrices and applied only by generate() with `adapter` set; the vision tower's modules are skipped. Returns
     // the matrices adapted.
     uint32_t load_adapter(const std::string& dir);
-    // Continues `prompt` one token at a time: next(logits) picks each token from the logits after the last one
-    // (negative: stop). Returns the tokens picked, at most max_new.
-    std::vector<int32_t> generate(std::span<const int32_t> prompt, uint32_t max_new,
-                                  const std::function<int32_t(std::span<const float>)>& next, bool adapter);
+    // Picks the token after `logits`; draft >= 0: the guess being checked there, to be returned with the
+    // probability the sampler gives it (else a token drawn as if the guess had been ruled out), so drafting leaves
+    // what is picked distributed as without it. Negative: stop.
+    using Next = std::function<int32_t(std::span<const float> logits, int32_t draft)>;
+    // Continues `prompt`: next() picks each token. draft > 0: up to that many (at most kMaxDraft) guessed tokens
+    // follow each one through the model in the same pass, from what followed an earlier occurrence of the last few
+    // tokens in the prompt or the output. Returns the tokens picked, at most max_new.
+    static constexpr uint32_t kMaxDraft = 3;
+    std::vector<int32_t> generate(std::span<const int32_t> prompt, uint32_t max_new, const Next& next, bool adapter,
+                                  uint32_t draft = 0);
+    // Draft tokens run since construction, and the passes that ran them.
+    uint64_t drafted() const { return drafted_; }
+    uint64_t verify_passes() const { return verify_passes_; }
     static constexpr uint32_t kDeepstack = 3; // layers an image's DeepStack features go into
     uint32_t layers() const { return uint32_t(layers_.size()); }
     bool qwen35() const { return qwen35_; }
@@ -72,8 +81,9 @@ private:
     void gated_attention(MTL::ComputeCommandEncoder*& enc, const Layer& L, MTL::Buffer* xn, MTL::Buffer* y, uint32_t T,
                          MTL::Buffer* cs);
     // generate()'s pass over tokens at positions pos0 on: their keys and values into the cache (cap rows a head), the
-    // last token's logits into `logits`.
-    void pass(std::span<const int32_t> ids, uint32_t pos0, uint32_t cap, std::span<float> logits);
+    // last `rows` tokens' logits into `logits`.
+    void pass(std::span<const int32_t> ids, uint32_t pos0, uint32_t cap, std::span<float> logits, uint32_t rows);
+    uint64_t drafted_ = 0, verify_passes_ = 0;
     // Rows of the token embedding table (BF16, read from the file).
     void embed(std::span<const int32_t> ids, float* out) const;
 
@@ -96,6 +106,9 @@ private:
         Tensor down, up;
     };
     std::vector<std::array<Side, kSides>> side_;
+    // A layer's q | k | v and gate | up downs as one matrix each (none where a module is not adapted).
+    std::vector<Tensor> side_qkv_, side_gu_;
+    uint32_t side_rows_ = 0; // the most adapter rows of a layer
     bool side_on_ = false;
     std::vector<MTL::Buffer*> cache_k_, cache_v_;
 };

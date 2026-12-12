@@ -481,20 +481,34 @@ uint32_t QwenText::load_adapter(const std::string& dir)
         std::memcpy(&u, &f, 4);
         return uint16_t((u + 0x7fff + ((u >> 16) & 1)) >> 16);
     };
+    // A layer's downs one after another in module order, so q | k | v and gate | up are each one matrix too.
+    std::vector<uint64_t> layer_bytes(layers_.size());
+    auto base = [&](uint32_t il, int which) -> const Tensor& {
+        const Layer& L = layers_[il];
+        return which == kSideQ ? L.q : which == kSideK ? L.k : which == kSideV ? L.v : which == kSideO ? L.o
+               : which == kSideGate ? L.gate : which == kSideUp ? L.up : L.down;
+    };
     for (const auto& [at, p] : pairs) {
-        const Layer& L = layers_[at.first];
-        const Tensor& W = at.second == kSideQ ? L.q : at.second == kSideK ? L.k : at.second == kSideV ? L.v
-                          : at.second == kSideO ? L.o : at.second == kSideGate ? L.gate
-                          : at.second == kSideUp ? L.up : L.down;
-        const uint32_t k = uint32_t(W.dims[0]), n = uint32_t(W.dims[1]);
         if (!p[0] || !p[1])
             throw std::runtime_error(std::format("{}: layer {} has half an adapter", dir, at.first));
+        layer_bytes[at.first] += uint64_t(round_up(uint32_t(p[0]->dims[1]), 64)) * base(at.first, at.second).dims[0] * 2;
+    }
+    std::vector<Tensor> downs(layers_.size());
+    for (uint32_t il = 0; il < layers_.size(); ++il)
+        if (layer_bytes[il])
+            downs[il] = reserve(layer_bytes[il], gguf::Type::BF16, {layer_bytes[il] / 2});
+    std::fill(layer_bytes.begin(), layer_bytes.end(), 0);
+    for (const auto& [at, p] : pairs) {
+        const Tensor& W = base(at.first, at.second);
+        const uint32_t k = uint32_t(W.dims[0]), n = uint32_t(W.dims[1]);
         const uint32_t rank = uint32_t(p[0]->dims[1]), R = round_up(rank, 64);
         if (p[0]->dims[0] != k || p[1]->dims[0] != rank || p[1]->dims[1] != n)
             throw std::runtime_error(std::format("{}: layer {}'s adapter does not fit its matrix", dir, at.first));
         const auto a = read_floats(*file, *p[0]), b = read_floats(*file, *p[1]);
         Side& s = side_[at.first][at.second];
-        s.down = reserve(uint64_t(R) * k * 2, gguf::Type::BF16, {k, R});
+        const Tensor& D = downs[at.first];
+        s.down = Tensor{D.buf, D.off + layer_bytes[at.first], gguf::Type::BF16, {k, R}};
+        layer_bytes[at.first] += uint64_t(R) * k * 2;
         s.up = reserve(uint64_t(n) * R * 2, gguf::Type::BF16, {R, n});
         auto* d = reinterpret_cast<uint16_t*>(static_cast<char*>(s.down.buf->contents()) + s.down.off);
         auto* u = reinterpret_cast<uint16_t*>(static_cast<char*>(s.up.buf->contents()) + s.up.off);
@@ -506,11 +520,32 @@ uint32_t QwenText::load_adapter(const std::string& dir)
             for (uint32_t j = 0; j < rank; ++j)
                 u[uint64_t(r) * R + j] = bf16(float(scale * b[uint64_t(r) * rank + j]));
     }
+    // The stacked groups, where every module of one is adapted.
+    side_qkv_.assign(layers_.size(), {});
+    side_gu_.assign(layers_.size(), {});
+    auto stack = [&](uint32_t il, int first, int last) {
+        Tensor t = side_[il][first].down;
+        for (int w = first; w <= last; ++w)
+            if (!side_[il][w].down.buf)
+                return Tensor{};
+        for (int w = first + 1; w <= last; ++w)
+            t.dims[1] += side_[il][w].down.dims[1];
+        return t;
+    };
+    side_rows_ = 0;
+    for (uint32_t il = 0; il < layers_.size(); ++il) {
+        side_qkv_[il] = stack(il, kSideQ, kSideV);
+        side_gu_[il] = stack(il, kSideGate, kSideUp);
+        uint64_t all = 0;
+        for (const Side& sd : side_[il])
+            all += sd.down.buf ? sd.down.dims[1] : 0;
+        side_rows_ = std::max(side_rows_, uint32_t(all));
+    }
     return uint32_t(pairs.size());
 }
 
-std::vector<int32_t> QwenText::generate(std::span<const int32_t> prompt, uint32_t max_new,
-                                        const std::function<int32_t(std::span<const float>)>& next, bool adapter)
+std::vector<int32_t> QwenText::generate(std::span<const int32_t> prompt, uint32_t max_new, const Next& next,
+                                        bool adapter, uint32_t draft)
 {
     if (qwen35_)
         throw std::runtime_error("text encoder: generation is Qwen3-VL's alone");
@@ -520,7 +555,8 @@ std::vector<int32_t> QwenText::generate(std::span<const int32_t> prompt, uint32_
         throw std::runtime_error("text encoder: no adapter loaded");
     if (prompt.empty())
         throw std::runtime_error("text encoder: nothing to continue");
-    const uint32_t cap = round_up(uint32_t(prompt.size()) + max_new, 128);
+    draft = std::min(draft, kMaxDraft);
+    const uint32_t cap = round_up(uint32_t(prompt.size()) + max_new + draft + 1, 128);
     cache_k_.clear();
     cache_v_.clear();
     for (uint32_t il = 0; il < layers_.size(); ++il) {
@@ -543,21 +579,60 @@ std::vector<int32_t> QwenText::generate(std::span<const int32_t> prompt, uint32_
         }
     } done{*this};
     side_on_ = adapter;
-    std::vector<float> logits(lm_head_.dims[1]);
-    pass(prompt, 0, cap, logits);
-    std::vector<int32_t> out;
-    for (uint32_t pos = uint32_t(prompt.size()); out.size() < max_new; ++pos) {
-        const int32_t t = next(logits);
-        if (t < 0)
+    const uint32_t V = uint32_t(lm_head_.dims[1]);
+    std::vector<float> logits(uint64_t(V) * (kMaxDraft + 1));
+    pass(prompt, 0, cap, std::span(logits).first(V), 1);
+    // The sequence so far: the prompt, the tokens picked, and last the one not yet run through the model.
+    std::vector<int32_t> seq(prompt.begin(), prompt.end());
+    std::vector<int32_t> ids;
+    int32_t t = next(std::span(logits).first(V), -1);
+    if (t < 0 || max_new == 0)
+        return {};
+    seq.push_back(t);
+    uint64_t picked = 1;
+    while (picked < max_new) {
+        const uint32_t pos = uint32_t(seq.size() - 1);
+        ids.assign(1, t);
+        // Drafts: what followed the latest earlier occurrence of the last 3, 2 or 1 tokens.
+        const uint32_t m = std::min<uint64_t>(draft, max_new - picked);
+        for (uint32_t ng = 3; m && ng >= 1 && ids.size() == 1; --ng) {
+            if (seq.size() <= ng)
+                continue;
+            const int32_t* tail = seq.data() + seq.size() - ng;
+            for (uint64_t j = seq.size() - ng; j-- > 0;)
+                if (std::equal(tail, tail + ng, seq.data() + j)) {
+                    for (uint64_t i = j + ng; i < seq.size() && ids.size() <= m; ++i)
+                        ids.push_back(seq[i]);
+                    if (ids.size() == 1)
+                        continue;
+                    break;
+                }
+        }
+        const uint32_t T = uint32_t(ids.size());
+        pass(ids, pos, cap, std::span(logits).first(uint64_t(V) * T), T);
+        // Row i's logits follow ids[i]: they check draft ids[i + 1], or pick past the last.
+        bool stop = false;
+        for (uint32_t i = 0; i < T && picked < max_new; ++i) {
+            const int32_t d = i + 1 < T ? ids[i + 1] : -1;
+            t = next(std::span(logits).subspan(uint64_t(V) * i, V), d);
+            if (t < 0) {
+                stop = true;
+                break;
+            }
+            seq.push_back(t);
+            ++picked;
+            if (t != d)
+                break;
+        }
+        if (stop)
             break;
-        out.push_back(t);
-        if (out.size() < max_new)
-            pass(std::span(&out.back(), 1), pos, cap, logits);
+        drafted_ += T - 1;
+        ++verify_passes_;
     }
-    return out;
+    return std::vector<int32_t>(seq.begin() + prompt.size(), seq.end());
 }
 
-void QwenText::pass(std::span<const int32_t> ids, uint32_t pos0, uint32_t cap, std::span<float> logits)
+void QwenText::pass(std::span<const int32_t> ids, uint32_t pos0, uint32_t cap, std::span<float> logits, uint32_t rows)
 {
     const uint32_t T = uint32_t(ids.size()), E = E_, kv = kv_ * kHeadDim, qw = heads_ * kHeadDim;
     const uint32_t nff = uint32_t(layers_[0].gate.dims[1]), q_pad = round_up(T, kAttnRows), pairs = kHeadDim / 2;
@@ -607,36 +682,88 @@ void QwenText::pass(std::span<const int32_t> ids, uint32_t pos0, uint32_t cap, s
         dispatch(enc, "heads_half", {src, rope ? cs : src, dst}, &a, sizeof(a), MTL::Size(kHeadDim / 2, T, kv_),
                  MTL::Size(64, 1, 1));
     };
-    // As encode(): a prompt's first token's outlier channels need more than bfloat activations.
-    bf16_split_ = T > 1;
+    // A few tokens (decode, a draft's check): the GEMVs reading the same input share a dispatch, the adapter's
+    // stacked downs with them; its ups, the output projections and the FFN's down add straight into their outputs
+    // and the residual.
+    const bool few = T < gemm_min_tokens_;
+    MTL::Buffer* lo = few && side_on_ ? scratch("g_side_lo", uint64_t(T) * side_rows_ * 4) : nullptr;
+    // Matrices with x, the adapter's downs (into lo) beside them; then its ups added into each output.
+    auto few_proj = [&](uint32_t il, std::initializer_list<std::tuple<const Tensor*, int, Arg, bool>> mats,
+                        MTL::Buffer* in, const Tensor* stacked) {
+        std::vector<Dense> jobs, ups;
+        for (const auto& [w, which, o, acc] : mats)
+            jobs.push_back({w, in, 0, o.buf, o.off, 0, acc});
+        if (side_on_) {
+            const Tensor* down = stacked && stacked->buf ? stacked
+                                 : mats.size() == 1 ? &side_[il][std::get<1>(*mats.begin())].down
+                                                    : nullptr;
+            if (down && down->buf) {
+                jobs.push_back({down, in, 0, lo, 0});
+                uint32_t col = 0;
+                for (const auto& [w, which, o, acc] : mats) {
+                    ups.push_back({&side_[il][which].up, lo, uint64_t(col) * 4, o.buf, o.off, 0, true,
+                                   uint32_t(down->dims[1])});
+                    col += uint32_t(side_[il][which].down.dims[1]);
+                }
+            }
+        }
+        gemv_dense(enc, jobs, T);
+        if (!ups.empty())
+            gemv_dense(enc, ups, T);
+        else
+            for (const auto& [w, which, o, acc] : mats)
+                side(il, which, in, o, uint32_t(w->dims[1]));
+    };
+    // As encode(): a prompt's first token's outlier channels need more than bfloat activations; a few tokens' GEMVs
+    // take x in float, so a token's logits are the same whatever else a pass runs.
+    bf16_split_ = true;
     for (uint32_t il = 0; il < layers_.size(); ++il) {
         const Layer& L = layers_[il];
         cur_layer_ = il;
         norm(enc, x, &L.attn_norm, xn, T, E, E, eps_);
-        proj(enc, L.q, xn, 0, q, 0, T);
-        side(il, kSideQ, xn, Arg{q}, qw);
-        proj(enc, L.k, xn, 0, k, 0, T);
-        side(il, kSideK, xn, Arg{k}, kv);
-        proj(enc, L.v, xn, 0, v, 0, T);
-        side(il, kSideV, xn, Arg{v}, kv);
+        if (few) {
+            few_proj(il, {{&L.q, kSideQ, Arg{q}, false}, {&L.k, kSideK, Arg{k}, false}, {&L.v, kSideV, Arg{v}, false}},
+                     xn, &side_qkv_[il]);
+        } else {
+            proj(enc, L.q, xn, 0, q, 0, T);
+            side(il, kSideQ, xn, Arg{q}, qw);
+            proj(enc, L.k, xn, 0, k, 0, T);
+            side(il, kSideK, xn, Arg{k}, kv);
+            proj(enc, L.v, xn, 0, v, 0, T);
+            side(il, kSideV, xn, Arg{v}, kv);
+        }
         norm(enc, q, &L.q_norm, q, T * heads_, kHeadDim, kHeadDim, eps_);
         norm(enc, k, &L.k_norm, k, T * kv_, kHeadDim, kHeadDim, eps_);
         heads(enc, q, qw, 0, heads_, T, q_pad, cs, 1, qh);
         cache(k, true, cache_k_[il]);
         cache(v, false, cache_v_[il]);
-        attention(enc, qh, cache_k_[il], cache_v_[il], att, T, q_pad, pos0 + T, cap, heads_, kv_, pos0, UINT32_MAX);
+        if (T <= 4)
+            attention_decode(enc, qh, cache_k_[il], cache_v_[il], att, T, q_pad, pos0 + T, cap, heads_, kv_, pos0);
+        else
+            attention(enc, qh, cache_k_[il], cache_v_[il], att, T, q_pad, pos0 + T, cap, heads_, kv_, pos0,
+                      UINT32_MAX);
+        const uint64_t up_off = uint64_t(T) * nff * 4; // the up half of gu
+        const SwigluArgs sa{T * nff, 0.0f};
+        if (few) {
+            few_proj(il, {{&L.o, kSideO, Arg{x}, true}}, att, nullptr);
+            norm(enc, x, &L.ffn_norm, xn, T, E, E, eps_);
+            few_proj(il, {{&L.gate, kSideGate, Arg{gu}, false}, {&L.up, kSideUp, Arg{gu, up_off}, false}}, xn,
+                     &side_gu_[il]);
+            dispatch_at(enc, "swiglu", {Arg{gu}, Arg{gu, up_off}, Arg{m}}, &sa, sizeof(sa), MTL::Size(T * nff, 1, 1),
+                        MTL::Size(256, 1, 1));
+            few_proj(il, {{&L.down, kSideDown, Arg{x}, true}}, m, nullptr);
+            continue;
+        }
         proj(enc, L.o, att, 0, y, 0, T);
         side(il, kSideO, att, Arg{y}, E);
         add(enc, x, y, x, T * E);
         norm(enc, x, &L.ffn_norm, xn, T, E, E, eps_);
         if (side_on_) {
-            const uint64_t rows = uint64_t(T) * nff * 4;
             proj(enc, L.gate, xn, 0, gu, 0, T);
             side(il, kSideGate, xn, Arg{gu}, nff);
-            proj(enc, L.up, xn, 0, gu, rows, T);
-            side(il, kSideUp, xn, Arg{gu, rows}, nff);
-            const SwigluArgs sa{T * nff, 0.0f};
-            dispatch_at(enc, "swiglu", {Arg{gu}, Arg{gu, rows}, Arg{m}}, &sa, sizeof(sa), MTL::Size(T * nff, 1, 1),
+            proj(enc, L.up, xn, 0, gu, up_off, T);
+            side(il, kSideUp, xn, Arg{gu, up_off}, nff);
+            dispatch_at(enc, "swiglu", {Arg{gu}, Arg{gu, up_off}, Arg{m}}, &sa, sizeof(sa), MTL::Size(T * nff, 1, 1),
                         MTL::Size(256, 1, 1));
             proj(enc, L.down, m, 0, y, 0, T);
             side(il, kSideDown, m, Arg{y}, E);
@@ -645,9 +772,9 @@ void QwenText::pass(std::span<const int32_t> ids, uint32_t pos0, uint32_t cap, s
         }
         add(enc, x, y, x, T * E);
     }
-    norm(enc, x, &norm_, xn, 1, E, E, eps_, uint64_t(T - 1) * E * 4, 0);
+    norm(enc, x, &norm_, xn, rows, E, E, eps_, uint64_t(T - rows) * E * 4, 0);
+    proj(enc, lm_head_, xn, 0, out, 0, rows);
     bf16_split_ = false;
-    proj(enc, lm_head_, xn, 0, out, 0, 1);
     enc->endEncoding();
     finish(cb);
     std::memcpy(logits.data(), out->contents(), logits.size() * 4);

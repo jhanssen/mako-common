@@ -16,6 +16,7 @@ namespace mako::models {
 
 namespace {
 
+using kernels::LokrArgs;
 using kernels::LoraArgs;
 
 } // namespace
@@ -52,6 +53,15 @@ uint32_t TransformerRuntime::add_lora(const std::string& path, float scale, std:
         const gguf::Tensor *a = nullptr, *b = nullptr, *alpha = nullptr;
     };
     std::map<std::string, Pair> mods;
+    // A LoKr's factors (LyCORIS): each whole, or as a product a b.
+    struct Kron {
+        const gguf::Tensor *w1 = nullptr, *w1_a = nullptr, *w1_b = nullptr, *w2 = nullptr, *w2_a = nullptr,
+                           *w2_b = nullptr;
+    };
+    std::map<std::string, Kron> krons;
+    static constexpr std::pair<const char*, const gguf::Tensor* Kron::*> kKron[] = {
+        {".lokr_w1", &Kron::w1},     {".lokr_w2", &Kron::w2},     {".lokr_w1_a", &Kron::w1_a},
+        {".lokr_w1_b", &Kron::w1_b}, {".lokr_w2_a", &Kron::w2_a}, {".lokr_w2_b", &Kron::w2_b}};
     std::map<std::string, const gguf::Tensor*> bias_diffs, weight_diffs;
     std::vector<std::string> unknown;
     static constexpr std::pair<const char*, int> kSuffixes[] = {
@@ -75,13 +85,20 @@ uint32_t TransformerRuntime::add_lora(const std::string& path, float scale, std:
             continue;
         }
         bool known = false;
-        for (const auto& [suffix, role] : kSuffixes)
+        for (const auto& [suffix, member] : kKron)
             if (name.ends_with(suffix)) {
-                Pair& p = mods[std::string(name.substr(0, name.size() - std::strlen(suffix)))];
-                (role == 0 ? p.a : role == 1 ? p.b : p.alpha) = &t;
+                krons[std::string(name.substr(0, name.size() - std::strlen(suffix)))].*member = &t;
                 known = true;
                 break;
             }
+        if (!known)
+            for (const auto& [suffix, role] : kSuffixes)
+                if (name.ends_with(suffix)) {
+                    Pair& p = mods[std::string(name.substr(0, name.size() - std::strlen(suffix)))];
+                    (role == 0 ? p.a : role == 1 ? p.b : p.alpha) = &t;
+                    known = true;
+                    break;
+                }
         if (!known)
             unknown.push_back(t.name);
     }
@@ -114,6 +131,13 @@ uint32_t TransformerRuntime::add_lora(const std::string& path, float scale, std:
                 return lora_target(c).w != nullptr || lora_cpu(c, r, k) != nullptr;
             })] = p;
         mods = std::move(renamed);
+        std::map<std::string, Kron> rk;
+        for (auto& [m, kr] : krons)
+            rk[dotted(m, [&](const std::string& c) {
+                uint32_t r = 0, k = 0;
+                return lora_target(c).w != nullptr || lora_cpu(c, r, k) != nullptr;
+            })] = kr;
+        krons = std::move(rk);
         std::map<std::string, const gguf::Tensor*> rb;
         for (auto& [m, t] : bias_diffs)
             rb[dotted(m, [&](const std::string& c) { return lora_bias(c) != nullptr; })] = t;
@@ -126,11 +150,26 @@ uint32_t TransformerRuntime::add_lora(const std::string& path, float scale, std:
             })] = t;
         weight_diffs = std::move(rw);
     }
+    // A LoKr's alpha is the module's .alpha.
+    std::map<std::string, const gguf::Tensor*> kron_alpha;
+    for (const auto& [m, kr] : krons)
+        if (auto it = mods.find(m); it != mods.end() && !it->second.a && !it->second.b) {
+            kron_alpha[m] = it->second.alpha;
+            mods.erase(it);
+        }
     for (const auto& [m, p] : mods) {
         uint32_t r = 0, k = 0;
         if (!p.a || !p.b || (!lora_target(m).w && !lora_cpu(m, r, k)))
             unknown.push_back(m);
     }
+    for (const auto& [m, kr] : krons) {
+        uint32_t r = 0, k = 0;
+        if (!(kr.w1 || (kr.w1_a && kr.w1_b)) || !(kr.w2 || (kr.w2_a && kr.w2_b)) ||
+            (!lora_target(m).w && !lora_cpu(m, r, k)))
+            unknown.push_back(m + " (LoKr)");
+    }
+    if (!krons.empty() && merge == false)
+        throw std::runtime_error(std::format("{}: a LoKr is merged into the weights, not kept beside them", path));
     for (const auto& [m, t] : bias_diffs) {
         const Tensor* b = lora_bias(m);
         if (!b || b->type != gguf::Type::F32 || t->elements() != b->dims[0])
@@ -145,6 +184,96 @@ uint32_t TransformerRuntime::add_lora(const std::string& path, float scale, std:
         throw std::runtime_error(std::format("{}: {} keys {} does not adapt, e.g. {}", path, unknown.size(), name(),
                                              unknown.front()));
     uint32_t done = 0, rank_seen = 0, side = 0, skipped = 0;
+    // A factor as [rows][cols] floats: whole, or the product a b.
+    auto factor = [&](const gguf::Tensor* w, const gguf::Tensor* a, const gguf::Tensor* b, uint32_t& rows,
+                      uint32_t& cols) {
+        if (w) {
+            if (w->dims.size() != 2)
+                throw std::runtime_error(std::format("{}: a LoKr factor of {} dimensions", path, w->dims.size()));
+            cols = uint32_t(w->dims[0]);
+            rows = uint32_t(w->dims[1]);
+            return read_floats(*file, *w);
+        }
+        const uint32_t rank = uint32_t(a->dims[0]);
+        if (a->dims.size() != 2 || b->dims.size() != 2 || b->dims[1] != rank)
+            throw std::runtime_error(std::format("{}: LoKr factors that do not multiply", path));
+        rows = uint32_t(a->dims[1]);
+        cols = uint32_t(b->dims[0]);
+        const auto av = read_floats(*file, *a), bv = read_floats(*file, *b);
+        std::vector<float> out(uint64_t(rows) * cols);
+        for (uint32_t i = 0; i < rows; ++i)
+            for (uint32_t j = 0; j < cols; ++j) {
+                double sum = 0;
+                for (uint32_t q = 0; q < rank; ++q)
+                    sum += double(av[uint64_t(i) * rank + q]) * bv[uint64_t(q) * cols + j];
+                out[uint64_t(i) * cols + j] = float(sum);
+            }
+        return out;
+    };
+    uint32_t lokr = 0;
+    for (const auto& [m, kr] : krons) {
+        uint32_t r1 = 0, c1 = 0, r2 = 0, c2 = 0;
+        const auto w1 = factor(kr.w1, kr.w1_a, kr.w1_b, r1, c1);
+        const auto w2 = factor(kr.w2, kr.w2_a, kr.w2_b, r2, c2);
+        // alpha / rank where a factor is a product (the second's rank when both are), else 1.
+        double s = scale;
+        if (const auto it = kron_alpha.find(m); (kr.w2_b || kr.w1_b) && (it != kron_alpha.end() || alpha)) {
+            const double a = it != kron_alpha.end() ? read_floats(*file, *it->second).front() : *alpha;
+            s *= a / double(kr.w2_b ? kr.w2_b->dims[1] : kr.w1_b->dims[1]);
+        }
+        const LoraTarget tg = lora_target(m);
+        if (!tg.w) {
+            uint32_t rows = 0, k = 0;
+            float* w = lora_cpu(m, rows, k);
+            if (r1 * r2 != rows || c1 * c2 != k)
+                throw std::runtime_error(std::format("{}: {} does not fit the weight it adapts", path, m));
+            for (uint32_t i = 0; i < rows; ++i)
+                for (uint32_t j = 0; j < k; ++j)
+                    w[uint64_t(i) * k + j] +=
+                        float(s * w1[(i / r2) * c1 + j / c2] * w2[uint64_t(i % r2) * c2 + j % c2]);
+            ++done;
+            ++lokr;
+            continue;
+        }
+        const uint32_t k = uint32_t(tg.w->dims[0]);
+        if (tg.optional && c1 * c2 != k) {
+            ++skipped;
+            continue;
+        }
+        if (r1 * r2 != tg.rows || c1 * c2 != k ||
+            (tg.w->type != gguf::Type::BF16 && tg.w->type != gguf::Type::F16 && tg.w->type != gguf::Type::I8))
+            throw std::runtime_error(std::format("{}: {} does not fit the weight it adapts", path, m));
+        if (tg.w->type == gguf::Type::I8 && k > 16384)
+            throw std::runtime_error(std::format("{}: {} has rows of {}, more than the int8 merge's 16384", path, m, k));
+        MTL::Buffer* b1 = scratch("l_a", w1.size() * 4);
+        MTL::Buffer* b2 = scratch("l_b", w2.size() * 4);
+        std::memcpy(b1->contents(), w1.data(), w1.size() * 4);
+        std::memcpy(b2->contents(), w2.data(), w2.size() * 4);
+        const LokrArgs la{k, tg.rows, tg.b_rot, c1, r2, c2, float(s)};
+        MTL::CommandBuffer* cb = ctx_.queue()->commandBuffer();
+        cur_cb_ = cb;
+        MTL::ComputeCommandEncoder* enc = encoder(cb, 0, -1);
+        if (tg.w->type == gguf::Type::I8) {
+            enc->setComputePipelineState(pso("lokr_merge_i8"));
+            enc->setBuffer(tg.w->buf, tg.w->off + uint64_t(tg.row0) * k, 0);
+            enc->setBuffer(b1, 0, 1);
+            enc->setBuffer(b2, 0, 2);
+            enc->setBytes(&la, sizeof(la), 3);
+            enc->setBuffer(tg.w->buf, tg.w->off + uint64_t(tg.w->dims[1]) * k + uint64_t(tg.row0) * 4, 4);
+            enc->dispatchThreadgroups(MTL::Size(tg.rows, 1, 1), MTL::Size(256, 1, 1));
+        } else {
+            enc->setComputePipelineState(pso(tg.w->type == gguf::Type::F16 ? "lokr_merge_f16" : "lokr_merge"));
+            enc->setBuffer(tg.w->buf, tg.w->off + uint64_t(tg.row0) * k * 2, 0);
+            enc->setBuffer(b1, 0, 1);
+            enc->setBuffer(b2, 0, 2);
+            enc->setBytes(&la, sizeof(la), 3);
+            enc->dispatchThreads(MTL::Size(k, tg.rows, 1), MTL::Size(256, 1, 1));
+        }
+        enc->endEncoding();
+        finish(cb);
+        ++done;
+        ++lokr;
+    }
     for (const auto& [m, p] : mods) {
         const LoraTarget tg = lora_target(m);
         if (!tg.w) { // a small matrix on the CPU: W += s * B A there
@@ -234,8 +363,12 @@ uint32_t TransformerRuntime::add_lora(const std::string& path, float scale, std:
     if (!done)
         throw std::runtime_error(path + ": no LoRA weights in it");
     lora_merged();
-    log::info("LoRA {}: {} tensors adapted ({} kept unmerged; rank {}, alpha {}), scale {}{}", path, done, side,
-              rank_seen, alpha ? std::format("{}", *alpha) : std::string("= rank"), scale,
+    log::info("LoRA {}: {} tensors adapted ({} kept unmerged{}{}), scale {}{}", path, done, side,
+              lokr ? std::format(", {} LoKr", lokr) : std::string(),
+              rank_seen ? std::format("; rank {}, alpha {}", rank_seen,
+                                      alpha ? std::format("{}", *alpha) : std::string("= rank"))
+                        : std::string(),
+              scale,
               skipped ? std::format("; {} skipped: made for the full model's modulation projections, which this "
                                     "pruned checkpoint folds into 8 coordinates", skipped)
                       : std::string());

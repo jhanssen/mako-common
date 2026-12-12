@@ -64,6 +64,20 @@ struct ShortBatchArgs {
     uint32_t y_tok, y_mat;  // floats between tokens' / matrices' y rows
 };
 
+struct DenseJob {
+    uint32_t k, n;   // k a multiple of 8
+    uint32_t ldx;    // floats between tokens' x rows
+    uint32_t ldy;    // floats between tokens' y rows
+    uint32_t acc;    // nonzero: y += W x
+    uint32_t tg0;    // the job's first threadgroup
+    uint32_t bf16_x; // nonzero: x rounded to bfloat
+};
+
+struct DenseArgs {
+    DenseJob job[4];
+    uint32_t jobs;
+};
+
 // gemv_slots.metal
 
 struct GemvJob {
@@ -132,6 +146,18 @@ struct AttnArgs {
     uint32_t limits = 0; // 1: query position p sees the keys before limits[p] instead (buffer 5, non-decreasing)
 };
 
+struct DecodeAttnArgs {
+    uint32_t n_q;    // queries, at most 4, at positions q_pos0 on, each seeing the keys up to its own
+    uint32_t q_pad;  // rows of a query head
+    uint32_t n_k;    // keys
+    uint32_t k_pad;  // rows of a key / value head
+    uint32_t heads, kv_heads;
+    uint32_t q_pos0;
+    uint32_t chunk;  // keys a split
+    uint32_t splits;
+    float scale;
+};
+
 struct HeadRowsArgs {
     uint32_t dim, src_pad, dst_pad, rows;
 };
@@ -168,6 +194,13 @@ struct HeadsPartialArgs {
 struct LoraArgs {
     uint32_t k, rows, rank; // the matrix's row length, the rows adapted, the adapter's rank
     uint32_t b_rot;         // row r of the matrix takes B's row (r + b_rot) % rows
+    float scale;
+};
+
+// A LoKr's change kron(w1, w2): w1 [rows / w2_rows][w1_cols], w2 [w2_rows][w2_cols], k = w1_cols * w2_cols.
+struct LokrArgs {
+    uint32_t k, rows, b_rot; // as LoraArgs
+    uint32_t w1_cols, w2_rows, w2_cols;
     float scale;
 };
 

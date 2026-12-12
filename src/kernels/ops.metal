@@ -647,6 +647,61 @@ kernel void lora_merge_i8(device int8_t* w [[buffer(0)]], device const float* a 
 }
 
 
+// A LoKr's change kron(w1, w2) at row r (rotated as lora_merge's B) and column c.
+static inline float lokr_delta(device const float* w1, device const float* w2, constant LokrArgs& p, uint r, uint c)
+{
+    const uint dr = (r + p.b_rot) % p.rows;
+    return w1[(dr / p.w2_rows) * p.w1_cols + c / p.w2_cols] *
+           w2[uint64_t(dr % p.w2_rows) * p.w2_cols + c % p.w2_cols];
+}
+
+// W += scale * kron(w1, w2) over BF16 (or F16) rows, as lora_merge. Grid (k, rows).
+template <typename T>
+kernel void lokr_merge(device T* w [[buffer(0)]], device const float* w1 [[buffer(1)]],
+                       device const float* w2 [[buffer(2)]], constant LokrArgs& p [[buffer(3)]],
+                       uint2 gid [[thread_position_in_grid]])
+{
+    const uint c = gid.x, r = gid.y;
+    if (c >= p.k || r >= p.rows)
+        return;
+    device T* x = w + uint64_t(r) * p.k + c;
+    *x = T(float(*x) + p.scale * lokr_delta(w1, w2, p, r, c));
+}
+template [[host_name("lokr_merge")]] kernel void lokr_merge<bfloat>(device bfloat*, device const float*,
+                                                                    device const float*, constant LokrArgs&, uint2);
+template [[host_name("lokr_merge_f16")]] kernel void lokr_merge<half>(device half*, device const float*,
+                                                                      device const float*, constant LokrArgs&, uint2);
+
+// The same over int8 rows with a float scale each, requantized as lora_merge_i8. k at most 16384.
+kernel void lokr_merge_i8(device int8_t* w [[buffer(0)]], device const float* w1 [[buffer(1)]],
+                          device const float* w2 [[buffer(2)]], constant LokrArgs& p [[buffer(3)]],
+                          device float* sc [[buffer(4)]], uint r [[threadgroup_position_in_grid]],
+                          uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup float part[8];
+    device int8_t* wr = w + uint64_t(r) * p.k;
+    const float s = sc[r];
+    float v[64];
+    float m = 0.0f;
+    for (uint j = 0, c = tid; c < p.k; ++j, c += 256) {
+        v[j] = s * float(wr[c]) + p.scale * lokr_delta(w1, w2, p, r, c);
+        m = max(m, abs(v[j]));
+    }
+    m = simd_max(m);
+    if ((tid & 31) == 0)
+        part[tid >> 5] = m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = part[0];
+    for (int i = 1; i < 8; ++i)
+        m = max(m, part[i]);
+    const float ns = m > 0.0f ? m / 127.0f : 1.0f / 127.0f, inv = 1.0f / ns;
+    for (uint j = 0, c = tid; c < p.k; ++j, c += 256)
+        wr[c] = int8_t(clamp(rint(v[j] * inv), -127.0f, 127.0f));
+    if (tid == 0)
+        sc[r] = ns;
+}
+
+
 // y = layer_norm(x) * (1 + scale) + shift over each row (no learned weights); one threadgroup per row.
 kernel void ln_affine(device const float* x [[buffer(0)]], device const float* scale [[buffer(1)]],
                       device const float* shift [[buffer(2)]], device float* y [[buffer(3)]],
@@ -1262,4 +1317,77 @@ kernel void gate_heads(device float* x [[buffer(0)]], device const float* src [[
         return;
     const float gv = src[uint64_t(t) * a.ld + a.col0 + h * a.stride + d];
     x[(uint64_t(t) * a.heads + h) * a.dim + d] *= 1.0f / (1.0f + exp(-gv));
+}
+
+
+// Attention of a few queries (decode, a draft's check) over 128-wide half heads: threadgroup (split, key head)
+// takes `chunk` keys for every query head sharing that key head, a simdgroup a query head, a lane 4 of the dims;
+// each query's running max, sum and output for the chunk go to part / ml [split][n_q][heads], which attn_decode_merge
+// combines.
+kernel void attn_decode(device const half* q [[buffer(0)]], device const half* k [[buffer(1)]],
+                        device const half* v [[buffer(2)]], device float* part [[buffer(3)]],
+                        device float2* ml [[buffer(4)]], constant DecodeAttnArgs& a [[buffer(5)]],
+                        uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort nsg [[simdgroups_per_threadgroup]], ushort lane [[thread_index_in_simdgroup]])
+{
+    constexpr int D = 128, MT = 4;
+    const uint s = tg.x, g = tg.y, G = a.heads / a.kv_heads;
+    const uint j0 = s * a.chunk, j1 = min(j0 + a.chunk, a.n_k);
+    device const half* kh = k + uint64_t(g) * a.k_pad * D + lane * 4;
+    device const half* vh = v + uint64_t(g) * a.k_pad * D + lane * 4;
+    for (uint hi = sg; hi < G; hi += nsg) {
+        const uint h = g * G + hi;
+        float4 qv[MT], acc[MT];
+        float m[MT], l[MT];
+        for (uint t = 0; t < MT; ++t) {
+            qv[t] = t < a.n_q ? float4(*reinterpret_cast<device const half4*>(q + (uint64_t(h) * a.q_pad + t) * D +
+                                                                               lane * 4)) * a.scale
+                              : float4(0.0f);
+            acc[t] = float4(0.0f);
+            m[t] = -INFINITY;
+            l[t] = 0.0f;
+        }
+        for (uint j = j0; j < j1; ++j) {
+            const float4 kv = float4(*reinterpret_cast<device const half4*>(kh + uint64_t(j) * D));
+            const float4 vv = float4(*reinterpret_cast<device const half4*>(vh + uint64_t(j) * D));
+            for (uint t = 0; t < a.n_q; ++t) {
+                if (j > a.q_pos0 + t)
+                    continue;
+                const float sc = simd_sum(dot(qv[t], kv));
+                const float mn = max(m[t], sc), c = exp(m[t] - mn), p = exp(sc - mn);
+                l[t] = l[t] * c + p;
+                acc[t] = acc[t] * c + p * vv;
+                m[t] = mn;
+            }
+        }
+        for (uint t = 0; t < a.n_q; ++t) {
+            const uint64_t e = (uint64_t(s) * a.n_q + t) * a.heads + h;
+            *reinterpret_cast<device float4*>(part + e * D + lane * 4) = acc[t];
+            if (lane == 0)
+                ml[e] = float2(m[t], l[t]);
+        }
+    }
+}
+
+// The splits of attn_decode combined: o [n_q][heads * 128], a threadgroup a (query, head), a thread a dim.
+kernel void attn_decode_merge(device const float* part [[buffer(0)]], device const float2* ml [[buffer(1)]],
+                              device float* o [[buffer(2)]], constant DecodeAttnArgs& a [[buffer(3)]],
+                              uint2 tg [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]])
+{
+    constexpr int D = 128;
+    const uint t = tg.x, h = tg.y, d = tid.x;
+    float mx = -INFINITY;
+    for (uint s = 0; s < a.splits; ++s)
+        mx = max(mx, ml[(uint64_t(s) * a.n_q + t) * a.heads + h].x);
+    float l = 0.0f, acc = 0.0f;
+    for (uint s = 0; s < a.splits; ++s) {
+        const uint64_t e = (uint64_t(s) * a.n_q + t) * a.heads + h;
+        const float2 v = ml[e];
+        if (v.x == -INFINITY)
+            continue;
+        const float w = exp(v.x - mx);
+        l += w * v.y;
+        acc += w * part[e * D + d];
+    }
+    o[uint64_t(t) * a.heads * D + uint64_t(h) * D + d] = acc / l;
 }

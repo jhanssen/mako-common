@@ -129,6 +129,27 @@ protected:
     static bool adjacent(const Tensor& a, const Tensor& b);
     void proj(MTL::ComputeCommandEncoder*& enc, const Tensor& w, MTL::Buffer* x, uint64_t x_off, MTL::Buffer* y,
               uint64_t y_off, uint32_t T, uint32_t ldy = 0);
+    // y (+)= W x for T tokens of BF16 rows (x rows ldx floats apart, 0: k; y rows ldy apart, 0: n; acc: added to y;
+    // bf16_x: x rounded to bfloat first), four tokens a dispatch, each token's sums the same for any T. Up to 4
+    // independent ones in one dispatch.
+    struct Dense {
+        const Tensor* w;
+        MTL::Buffer* x;
+        uint64_t x_off;
+        MTL::Buffer* y;
+        uint64_t y_off;
+        uint32_t ldy = 0;
+        bool acc = false;
+        uint32_t ldx = 0;
+        bool bf16_x = false;
+    };
+    void gemv_dense(MTL::ComputeCommandEncoder*& enc, std::span<const Dense> jobs, uint32_t T);
+    void gemv_dense(MTL::ComputeCommandEncoder*& enc, const Tensor& w, MTL::Buffer* x, uint64_t x_off, MTL::Buffer* y,
+                    uint64_t y_off, uint32_t T, uint32_t ldy = 0, bool acc = false, uint32_t ldx = 0)
+    {
+        const Dense j{&w, x, x_off, y, y_off, ldy, acc, ldx};
+        gemv_dense(enc, std::span(&j, 1), T);
+    }
     void dispatch(MTL::ComputeCommandEncoder*& enc, const std::string& fn, std::initializer_list<MTL::Buffer*> bufs,
                   const void* args, size_t args_size, MTL::Size grid, MTL::Size tg, bool threads = true);
     void norm(MTL::ComputeCommandEncoder*& enc, MTL::Buffer* x, const Tensor* w, MTL::Buffer* y, uint32_t rows,
