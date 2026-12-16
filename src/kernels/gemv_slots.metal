@@ -820,6 +820,7 @@ kernel void mako_mul_mv_jobs(constant GemvJob* jobs [[buffer(0)]], constant uint
     case JOB_IQ1_S: mako_iq1_s_impl<4>(args, src0, src1, dst, shmem, tg, tiisg, sgitg); break;
     case JOB_IQ1_M: mako_iq1_m_impl<4>(args, src0, src1, dst, shmem, tg, tiisg, sgitg); break;
     case JOB_IQ4_XS: mmv_fn<kernel_mul_mv_iq4_xs_f32_impl<N_R0_IQ4_XS>>(args, src0, src1, dst, shmem, tg, tiitg, tiisg, sgitg); break;
+    case JOB_Q3_K: mmv_fn<kernel_mul_mv_q3_K_f32_impl<N_R0_Q3_K>>(args, src0, src1, dst, shmem, tg, tiitg, tiisg, sgitg); break;
     default: break;
     }
 }

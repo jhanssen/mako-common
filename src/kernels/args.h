@@ -99,7 +99,7 @@ struct GemvJob {
 };
 enum JobType : uint32_t {
     JOB_Q6_K = 0, JOB_Q8_0 = 1, JOB_F32_4 = 2, JOB_IQ2_XXS = 3, JOB_IQ3_XXS = 4, JOB_IQ2_S = 5, JOB_IQ3_S = 6,
-    JOB_Q5_K = 7, JOB_IQ2_XS = 8, JOB_IQ1_S = 9, JOB_IQ1_M = 10, JOB_IQ4_XS = 11,
+    JOB_Q5_K = 7, JOB_IQ2_XS = 8, JOB_IQ1_S = 9, JOB_IQ1_M = 10, JOB_IQ4_XS = 11, JOB_Q3_K = 12,
 };
 
 // moe_route.h

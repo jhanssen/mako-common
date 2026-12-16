@@ -1,4 +1,4 @@
-// Prefill GEMM: y[t][n] = sum_k W[n][k] * x[t][k] for many tokens, x in half (F32, Q8_0, Q6_K, Q5_K, Q4_K, IQ1_S, IQ1_M,
+// Prefill GEMM: y[t][n] = sum_k W[n][k] * x[t][k] for many tokens, x in half (F32, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, IQ1_S, IQ1_M,
 // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, F16 weights) or in bfloat (BF16 weights); matmul2d accumulates into a float cooperative tensor (the GPU's matrix units where it has
 // them).
 #include <metal_stdlib>
@@ -18,7 +18,7 @@ using namespace mpp::tensor_ops;
 constant int TM = 64, TN = 64, TK = 64;
 
 
-enum WeightType { F32 = 0, Q8_0 = 1, Q6_K = 2, IQ2_XXS = 3, IQ2_S = 4, IQ3_XXS = 5, F16 = 6, IQ3_S = 7, Q4_K = 8, Q5_K = 9, IQ4_XS = 10, IQ2_XS = 11, IQ1_S = 12, IQ1_M = 13 };
+enum WeightType { F32 = 0, Q8_0 = 1, Q6_K = 2, IQ2_XXS = 3, IQ2_S = 4, IQ3_XXS = 5, F16 = 6, IQ3_S = 7, Q4_K = 8, Q5_K = 9, IQ4_XS = 10, IQ2_XS = 11, IQ1_S = 12, IQ1_M = 13, Q3_K = 14 };
 
 // 8 weights from a grid entry (8 or 4 bytes per entry), signs from bit i of sb, times dl.
 static void grid8(constant uchar* g, uint sb, float dl, threadgroup half* out)
@@ -180,6 +180,26 @@ static void dequant32(device const uchar* row, uint k0, threadgroup half* out)
                 q |= ((qh[l] >> j) & 1) << 4;
             out[l] = half(d * float(q) - dm);
         }
+    } else if (Type == Q3_K) {
+        // 110 bytes per 256: hmask[32], qs[64], 6-bit scales of 16 sub-blocks of 16 in 12 bytes, d. Piece j's 32 weights
+        // are bit pair j % 4 of qs[32 * (j / 4)..], less 4 where bit j of hmask is clear; scales 2j and 2j + 1.
+        device const uchar* blk = row + (k0 / 256) * 110;
+        const uint j = (k0 % 256) / 32;
+        device const uchar* hm = blk;
+        device const uchar* qs = blk + 32 + 32 * (j / 4);
+        device const uchar* sc = blk + 96;
+        const float d = float(*reinterpret_cast<device const half*>(blk + 108));
+        float dl[2];
+        for (short h = 0; h < 2; ++h) {
+            const uint i = 2 * j + h;
+            const uint lo = i < 8 ? (sc[i] & 0xF) : (sc[i - 8] >> 4), hi = (sc[8 + i % 4] >> (2 * (i / 4))) & 3;
+            dl[h] = d * float(int(lo | (hi << 4)) - 32);
+        }
+        const uint shift = 2 * (j % 4);
+        for (short l = 0; l < 32; ++l) {
+            const int q = int((qs[l] >> shift) & 3) - ((hm[l] >> j) & 1 ? 0 : 4);
+            out[l] = half(dl[l / 16] * float(q));
+        }
     } else {
         // Q6_K, 210 bytes per 256: ql[128] low nibbles, qh[64] high pairs, scales[16], d. The 32 weights at
         // k0 share half n, quarter qt: low or high nibbles of ql, bit pair qt of qh, scales by 16.
@@ -208,7 +228,7 @@ kernel void gemm(device const uchar* w [[buffer(0)]], device const half* x [[buf
                  ushort tid [[thread_index_in_threadgroup]])
 {
     constexpr bool iq = Type == IQ1_S || Type == IQ1_M || Type == IQ2_XXS || Type == IQ2_XS || Type == IQ2_S ||
-                        Type == IQ3_XXS || Type == IQ3_S;
+                        Type == IQ3_XXS || Type == IQ3_S || Type == Q3_K;
     constexpr int KD = iq && TM <= 32 ? 64 : 256, NSG = 4;
     threadgroup half ws[TN * KD];
     uint ty0 = tg.y;
@@ -290,7 +310,7 @@ kernel void gemm_glu(device const uchar* wg [[buffer(0)]], device const half* x 
                      ushort tid [[thread_index_in_threadgroup]])
 {
     constexpr bool iq = Type == IQ1_S || Type == IQ1_M || Type == IQ2_XXS || Type == IQ2_XS || Type == IQ2_S ||
-                        Type == IQ3_XXS || Type == IQ3_S;
+                        Type == IQ3_XXS || Type == IQ3_S || Type == Q3_K;
     constexpr int KD = iq && TM <= 32 ? 64 : 256, NSG = 4, TN = 32, H = TN / 2;
     // The weight tiles, then the sums, up to 128 rows at a time (P x 32 floats).
     constexpr int P = TM < 128 ? TM : 128, words = TN * KD / 2 > P * TN ? TN * KD / 2 : P * TN;
@@ -358,6 +378,7 @@ GEMM_GLU_ALL("q8_0", Q8_0)
 GEMM_GLU_ALL("q6_k", Q6_K)
 GEMM_GLU_ALL("q5_k", Q5_K)
 GEMM_GLU_ALL("q4_k", Q4_K)
+GEMM_GLU_IQ("q3_k", Q3_K)
 GEMM_GLU_ALL("iq4_xs", IQ4_XS)
 GEMM_GLU_IQ("iq3_xxs", IQ3_XXS)
 GEMM_GLU_IQ("iq3_s", IQ3_S)
@@ -725,6 +746,16 @@ template [[host_name("gemm_q4_k_64x32")]] kernel void gemm<Q4_K, 64, 32>(device 
 template [[host_name("gemm_q4_k_128x32")]] kernel void gemm<Q4_K, 128, 32>(device const uchar*, device const half*, device float*,
     constant GemmArgs&, uint2, ushort);
 template [[host_name("gemm_q4_k_256x32")]] kernel void gemm<Q4_K, 256, 32>(device const uchar*, device const half*, device float*,
+    constant GemmArgs&, uint2, ushort);
+template [[host_name("gemm_q3_k_16x32")]] kernel void gemm<Q3_K, 16, 32>(device const uchar*, device const half*, device float*,
+    constant GemmArgs&, uint2, ushort);
+template [[host_name("gemm_q3_k_32x32")]] kernel void gemm<Q3_K, 32, 32>(device const uchar*, device const half*, device float*,
+    constant GemmArgs&, uint2, ushort);
+template [[host_name("gemm_q3_k_64x32")]] kernel void gemm<Q3_K, 64, 32>(device const uchar*, device const half*, device float*,
+    constant GemmArgs&, uint2, ushort);
+template [[host_name("gemm_q3_k_128x32")]] kernel void gemm<Q3_K, 128, 32>(device const uchar*, device const half*, device float*,
+    constant GemmArgs&, uint2, ushort);
+template [[host_name("gemm_q3_k_256x32")]] kernel void gemm<Q3_K, 256, 32>(device const uchar*, device const half*, device float*,
     constant GemmArgs&, uint2, ushort);
 template [[host_name("gemm_iq2_xs_16x32")]] kernel void gemm<IQ2_XS, 16, 32>(device const uchar*, device const half*, device float*,
     constant GemmArgs&, uint2, ushort);

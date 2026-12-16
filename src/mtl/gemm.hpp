@@ -9,7 +9,7 @@
 namespace mako::mtl {
 
 // y[t][n] = sum_k W[n][k] * x[t][k] for many tokens (prefill), x in half: weights dequantized to half and multiplied
-// with matmul2d, float accumulation. F32, Q8_0, Q6_K, Q5_K, Q4_K, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S and F16 weights; k a
+// with matmul2d, float accumulation. F32, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S and F16 weights; k a
 // multiple of 32. BF16 weights take x in bfloat, both read straight from device memory; k a multiple of 64. I8
 // weights (int8 rows with a float scale each after the rows, quantize_i8()'s layout) take x the same way, the sums
 // exact in int32; k a multiple of 128.

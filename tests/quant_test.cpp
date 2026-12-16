@@ -1,5 +1,6 @@
 // Quantizers (Q4_K, Q5_K, Q6_K): round-trip error of random rows through CPU dequantization, and the GPU GEMV and
 // prefill GEMM on the quantized rows against the CPU product with the dequantized rows (the layouts the kernels read).
+// Formats without a quantizer (Q3_K): random blocks, the same GEMV and GEMM checks.
 //   quant_test
 #include "mtl/context.hpp"
 #include "mtl/gemm.hpp"
@@ -133,6 +134,67 @@ int main()
             check(weighted < plain, std::format("{}: importance-weighted error {:.3e} with the importance, {:.3e} without",
                                                 mako::gguf::traits(t).name, weighted, plain));
         }
+    }
+    // Random blocks (d small and finite) of formats mako dequantizes but does not quantize.
+    for (const auto t : {Type::Q3_K}) {
+        const auto& tr = mako::gguf::traits(t);
+        const uint64_t rb = mako::mtl::Gemv::row_bytes(t, k), blocks = uint64_t(k) / tr.block_elems * n;
+        const uint64_t d_off = t == Type::Q3_K ? 108 : 0;
+        std::vector<std::byte> q(rb * n);
+        for (auto& b : q)
+            b = std::byte(rng());
+        for (uint64_t i = 0; i < blocks; ++i) {
+            const _Float16 d = _Float16(0.001f * float(1 + i % 7));
+            std::memcpy(q.data() + i * tr.block_bytes + d_off, &d, 2);
+        }
+        std::vector<float> back(uint64_t(k) * n);
+        for (uint32_t r = 0; r < n; ++r)
+            mako::quant::dequant_row(t, q.data() + r * rb, back.data() + uint64_t(r) * k, k);
+        mako::mtl::Ref<MTL::Buffer> wb(ctx.device()->newBuffer(q.size(), MTL::ResourceStorageModeShared));
+        std::memcpy(wb->contents(), q.data(), q.size());
+        mako::mtl::Ref<MTL::Buffer> xb(ctx.device()->newBuffer(k * 4, MTL::ResourceStorageModeShared));
+        std::memcpy(xb->contents(), x.data(), k * 4);
+        mako::mtl::Ref<MTL::Buffer> yb(ctx.device()->newBuffer(n * 4, MTL::ResourceStorageModeShared));
+        const uint32_t T = 300;
+        std::vector<_Float16> xh(uint64_t(T) * k);
+        for (auto& v : xh)
+            v = _Float16(nd(rng));
+        mako::mtl::Ref<MTL::Buffer> xhb(ctx.device()->newBuffer(xh.size() * 2, MTL::ResourceStorageModeShared));
+        std::memcpy(xhb->contents(), xh.data(), xh.size() * 2);
+        mako::mtl::Ref<MTL::Buffer> ytb(ctx.device()->newBuffer(uint64_t(T) * n * 4, MTL::ResourceStorageModeShared));
+        auto* cb = ctx.queue()->commandBuffer();
+        auto* enc = cb->computeCommandEncoder();
+        gemv.encode(enc, mako::mtl::Gemv::Args{t, k, n, 1, 1, false}, wb.get(), 0, xb.get(), 0, yb.get(), 0);
+        gemm.encode(enc, t, k, n, T, wb.get(), 0, xhb.get(), 0, ytb.get(), 0);
+        enc->endEncoding();
+        cb->commit();
+        cb->waitUntilCompleted();
+        const auto* y = static_cast<const float*>(yb->contents());
+        double gerr = 0, gref = 0;
+        for (uint32_t r = 0; r < n; ++r) {
+            double dot = 0;
+            for (uint32_t i = 0; i < k; ++i)
+                dot += double(back[uint64_t(r) * k + i]) * x[i];
+            gerr += (y[r] - dot) * (y[r] - dot);
+            gref += dot * dot;
+        }
+        const double grel = std::sqrt(gerr / gref);
+        check(grel < 1e-4, std::format("{}: GPU GEMV vs CPU dequantized product (random blocks), relative error {:.2e}",
+                                       tr.name, grel));
+        const auto* yt = static_cast<const float*>(ytb->contents());
+        double merr = 0, mref = 0;
+        for (uint32_t tok = 0; tok < T; ++tok)
+            for (uint32_t r = 0; r < n; ++r) {
+                double dot = 0;
+                for (uint32_t i = 0; i < k; ++i)
+                    dot += double(_Float16(back[uint64_t(r) * k + i])) * double(xh[uint64_t(tok) * k + i]);
+                const double e = yt[uint64_t(tok) * n + r] - dot;
+                merr += e * e;
+                mref += dot * dot;
+            }
+        const double mrel = std::sqrt(merr / mref);
+        check(mrel < 1e-3, std::format("{}: GPU GEMM ({} tokens) vs CPU product with half weights, relative error {:.2e}",
+                                       tr.name, T, mrel));
     }
     std::println("{}", failures ? std::format("{} FAILED", failures) : "all passed");
     return failures ? 1 : 0;

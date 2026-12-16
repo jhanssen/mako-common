@@ -113,13 +113,32 @@ void qk(const std::byte* src, float* dst, uint64_t k, int bits)
     }
 }
 
+// Q3_K: super-blocks of 256, hmask[32] (the third bit, clear: minus 4), qs[64] (bit pairs), 16 6-bit scales in 12
+// bytes (offset by 32), d.
+void q3_k(const std::byte* src, float* dst, uint64_t k)
+{
+    for (uint64_t b = 0; b < k / 256; ++b, src += 110) {
+        const auto* hm = reinterpret_cast<const uint8_t*>(src);
+        const auto* qs = hm + 32;
+        const auto* sc = hm + 96;
+        const float d = f16(src + 108);
+        for (int i = 0; i < 256; ++i) {
+            const int j = i / 32, l = i % 32, s = 2 * j + l / 16;
+            const int lo = s < 8 ? (sc[s] & 0xF) : (sc[s - 8] >> 4), hi = (sc[8 + s % 4] >> (2 * (s / 4))) & 3;
+            const int q = ((qs[32 * (j / 4) + l] >> (2 * (j % 4))) & 3) - ((hm[l] >> j) & 1 ? 0 : 4);
+            dst[i] = d * float((lo | (hi << 4)) - 32) * float(q);
+        }
+        dst += 256;
+    }
+}
+
 } // namespace
 
 bool can_dequant(gguf::Type type)
 {
     using gguf::Type;
     return type == Type::F32 || type == Type::F16 || type == Type::BF16 || type == Type::Q8_0 || type == Type::Q6_K ||
-           type == Type::Q4_K || type == Type::Q5_K || type == Type::IQ4_NL || type == Type::F8_E4M3;
+           type == Type::Q3_K || type == Type::Q4_K || type == Type::Q5_K || type == Type::IQ4_NL || type == Type::F8_E4M3;
 }
 
 void dequant_row(gguf::Type type, const std::byte* src, float* dst, uint64_t k)
@@ -138,6 +157,7 @@ void dequant_row(gguf::Type type, const std::byte* src, float* dst, uint64_t k)
     case Type::Q8_0: q8_0(src, dst, k); return;
     case Type::Q6_K: q6_k(src, dst, k); return;
     case Type::IQ4_NL: iq4_nl(src, dst, k); return;
+    case Type::Q3_K: q3_k(src, dst, k); return;
     case Type::Q4_K: qk(src, dst, k, 4); return;
     case Type::Q5_K: qk(src, dst, k, 5); return;
     case Type::F8_E4M3:

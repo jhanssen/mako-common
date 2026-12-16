@@ -24,6 +24,7 @@ const char* kernel_name(gguf::Type type)
     case gguf::Type::Q6_K: return "gemm_q6_k";
     case gguf::Type::Q4_K: return "gemm_q4_k";
     case gguf::Type::Q5_K: return "gemm_q5_k";
+    case gguf::Type::Q3_K: return "gemm_q3_k";
     case gguf::Type::IQ2_XXS: return "gemm_iq2_xxs";
     case gguf::Type::IQ2_S: return "gemm_iq2_s";
     case gguf::Type::IQ3_XXS: return "gemm_iq3_xxs";
@@ -65,11 +66,13 @@ MTL::ComputePipelineState* Gemm::pso(const std::string& name)
 
 namespace {
 
+// Formats staged in small tiles (16 tokens, 64 columns a step up to 32): the IQ ones and Q3_K, whose dequantization
+// dominates there too (Q3_K 2048 x 4096 at 1-16 tokens: 16 us, 22 in 32-token tiles of 256-column steps).
 bool is_iq(gguf::Type type)
 {
     return type == gguf::Type::IQ2_XXS || type == gguf::Type::IQ2_XS || type == gguf::Type::IQ2_S ||
            type == gguf::Type::IQ3_XXS || type == gguf::Type::IQ3_S || type == gguf::Type::IQ1_S ||
-           type == gguf::Type::IQ1_M;
+           type == gguf::Type::IQ1_M || type == gguf::Type::Q3_K;
 }
 
 // The staged kernels' token tile for t tokens.
@@ -100,7 +103,7 @@ std::vector<TileRun> plan_tiles(gguf::Type type, uint32_t t)
 {
     constexpr uint32_t sizes[] = {16, 32, 64, 128, 256};
     constexpr float cost[] = {0.33f, 0.45f, 0.65f, 1.0f, 1.86f};
-    const uint32_t first = is_iq(type) ? 0 : 1; // 16-token tiles: IQ weights only
+    const uint32_t first = is_iq(type) ? 0 : 1; // 16-token tiles: is_iq formats only
     std::vector<TileRun> runs;
     const uint32_t big = t > 512 ? (t - 256) / 256 : 0; // whole 256-token tiles before the search
     if (big)
@@ -148,6 +151,7 @@ const char* glu_name(gguf::Type type)
     case gguf::Type::Q6_K: return "gemm_glu_q6_k";
     case gguf::Type::Q5_K: return "gemm_glu_q5_k";
     case gguf::Type::Q4_K: return "gemm_glu_q4_k";
+    case gguf::Type::Q3_K: return "gemm_glu_q3_k";
     case gguf::Type::IQ4_XS: return "gemm_glu_iq4_xs";
     case gguf::Type::IQ3_XXS: return "gemm_glu_iq3_xxs";
     case gguf::Type::IQ3_S: return "gemm_glu_iq3_s";

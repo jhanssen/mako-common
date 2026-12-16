@@ -114,6 +114,7 @@ int job_type(gguf::Type t, int& nr0, int& rows_per_tg)
     case Type::IQ1_S: nr0 = 4, rows_per_tg = 16; return kernels::JOB_IQ1_S;
     case Type::IQ1_M: nr0 = 4, rows_per_tg = 16; return kernels::JOB_IQ1_M;
     case Type::IQ4_XS: nr0 = 2, rows_per_tg = 8; return kernels::JOB_IQ4_XS;
+    case Type::Q3_K: nr0 = 2, rows_per_tg = 8; return kernels::JOB_Q3_K;
     default: return -1;
     }
 }
