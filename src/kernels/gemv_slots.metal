@@ -214,11 +214,11 @@ kernel void mako_mul_mv_q8_0_tokens(constant ggml_metal_kargs_mul_mv& args, devi
 Q8_TOKENS_R(2) Q8_TOKENS_R(4) Q8_TOKENS_R(8)
 
 typedef decltype(mako_mul_mv_slots<mmv_fn<kernel_mul_mv_t_t_disp<float, float>>>) mako_mul_mv_slots_t;
-typedef decltype(mako_mul_mv_slots<mmv_fn<kernel_mul_mv_t_t_4_disp<float, float4, float, float4>>>) mako_mul_mv_slots_4_t;
+typedef decltype(mako_mul_mv_slots<mmv_fn<kernel_mul_mv_t_t_4_disp<float, float>>>) mako_mul_mv_slots_4_t;
 
 #define SLOTS(name, ...) template [[host_name("mako_mul_mv_slots_" name)]] kernel mako_mul_mv_slots_t mako_mul_mv_slots<mmv_fn<__VA_ARGS__>>;
 template [[host_name("mako_mul_mv_slots_f32_f32")]] kernel mako_mul_mv_slots_t mako_mul_mv_slots<mmv_fn<kernel_mul_mv_t_t_disp<float, float>>>;
-template [[host_name("mako_mul_mv_slots_f32_f32_4")]] kernel mako_mul_mv_slots_4_t mako_mul_mv_slots<mmv_fn<kernel_mul_mv_t_t_4_disp<float, float4, float, float4>>>;
+template [[host_name("mako_mul_mv_slots_f32_f32_4")]] kernel mako_mul_mv_slots_4_t mako_mul_mv_slots<mmv_fn<kernel_mul_mv_t_t_4_disp<float, float>>>;
 SLOTS("q8_0_f32", kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0>)
 SLOTS("q4_0_f32", mul_vec_q_n_f32_impl<block_q4_0, N_R0_Q4_0>)
 SLOTS("mxfp4_f32", kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>)
@@ -810,7 +810,7 @@ kernel void mako_mul_mv_jobs(constant GemvJob* jobs [[buffer(0)]], constant uint
     switch (job.type) {
     case JOB_Q6_K: mmv_fn<kernel_mul_mv_q6_K_f32_impl<N_R0_Q6_K>>(args, src0, src1, dst, shmem, tg, tiitg, tiisg, sgitg); break;
     case JOB_Q8_0: mmv_fn<kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0>>(args, src0, src1, dst, shmem, tg, tiitg, tiisg, sgitg); break;
-    case JOB_F32_4: mmv_fn<kernel_mul_mv_t_t_4_disp<float, float4, float, float4>>(args, src0, src1, dst, shmem, tg, tiitg, tiisg, sgitg); break;
+    case JOB_F32_4: mmv_fn<kernel_mul_mv_t_t_4_disp<float, float>>(args, src0, src1, dst, shmem, tg, tiitg, tiisg, sgitg); break;
     case JOB_IQ2_XXS: mako_iq2_xxs_impl<4>(args, src0, src1, dst, shmem, tg, tiisg, sgitg); break;
     case JOB_IQ3_XXS: mako_iq3_xxs_impl<4>(args, src0, src1, dst, shmem, tg, tiisg, sgitg); break;
     case JOB_IQ2_S: mako_iq2_s_impl<4>(args, src0, src1, dst, shmem, tg, tiisg, sgitg); break;
